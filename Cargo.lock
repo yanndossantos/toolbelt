@@ -3676,7 +3676,7 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 
 [[package]]
 name = "toolbelt-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3694,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "toolbelt-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "windows 0.58.0",
@@ -3703,18 +3703,18 @@ dependencies = [
 
 [[package]]
 name = "toolbelt-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "png 0.17.16",
 ]
 
 [[package]]
 name = "toolbelt-ddc"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "toolbelt-probe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "toolbelt-audio",
  "toolbelt-capture",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "toolbelt-recorder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows 0.58.0",
 ]
