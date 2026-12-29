@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Toolbelt — Enregistrement</title>
+  <style>
+    /* La fenêtre est transparente sans ombre : la pilule (ou la carte
+       d'erreur) est dessinée par la page elle-même, coins arrondis
+       compris. Même palette que le reste de l'app (panneau #24262b,
+       accents #65b7ee).
+
+       Deux modes dans la même fenêtre : enregistrement (pilule 196×56) et
+       erreur (carte 460×148). Rust redimensionne et repositionne la
+       fenêtre — la page n'a pas les ACL pour ça — puis bascule le contenu
+       via eval(). */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      overflow: hidden;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 12px;
+      font-family: "Segoe UI", "Segoe UI Variable", system-ui, sans-serif;
+      font-size: 13px;
+      color: #e8eaed;
+      background: #24262b;
+      border-radius: 28px;
+      cursor: default;
+      user-select: none;
+    }
+
+    /* Mode erreur : carte plus haute, coins moins arrondis, disposition en
+       colonne (titre, message, bouton). */
+    body.errmode {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+      padding: 14px 16px;
+      border-radius: 14px;
+    }
+
+    /* Point rouge qui clignote : signature universelle d'un enregistrement
+       en cours, même lecture que le bouton de l'overlay. */
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #e5484d;
+      animation: blink 1.2s ease-in-out infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes blink {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    #elapsed {
+      flex: 1;
+      font-variant-numeric: tabular-nums;
+      font-size: 14px;
+      letter-spacing: 0.5px;
+    }
+
+    #stop {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border: 1px solid #3c3f46;
+      border-radius: 16px;
+      background: #2c2f35;
+      color: #e8eaed;
+      font: inherit;
+      font-size: 12px;
+      cursor: default;
+      transition: background 120ms, border-color 120ms;
+      flex-shrink: 0;
+    }
+
+    #stop:hover { background: #35383f; border-color: #e5484d; }
+    #stop:active { background: #3c3f46; }
+
+    #stop svg {
+      width: 11px;
+      height: 11px;
+      fill: #e5484d;
+    }
+
+    #errtitle {
+      display: none;
+      color: #e5484d;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    /* Message d'erreur : le diagnostic ffmpeg complet, retours à la ligne
+       préservés (white-space: pre-wrap). La carte est haute de 148 px :
+       au-delà, le message défile. */
+    #error {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      color: #f0a3a6;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    #close {
+      display: none;
+      align-self: flex-end;
+      height: 30px;
+      padding: 0 14px;
+      border: 1px solid #3c3f46;
+      border-radius: 15px;
+      background: #2c2f35;
+      color: #e8eaed;
+      font: inherit;
+      font-size: 12px;
+      cursor: default;
+      transition: background 120ms, border-color 120ms;
+    }
+
+    #close:hover { background: #35383f; border-color: #65b7ee; }
+    #close:active { background: #3c3f46; }
+
+    body.errmode #errtitle,
+    body.errmode #error,
+    body.errmode #close { display: block; }
+
+    body.errmode #dot,
+    body.errmode #elapsed,
+    body.errmode #stop { display: none; }
+  </style>
+</head>
+<body>
+  <div class="dot" id="dot"></div>
+  <div id="elapsed">0:00</div>
+  <button id="stop" title="Arrêter l'enregistrement (Win+Shift+X)">
+    <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="1.5" /></svg>
+    Arrêter
+  </button>
+
+  <div id="errtitle">Échec de l'enregistrement</div>
+  <div id="error"></div>
+  <button id="close">Fermer</button>
+
+  <script>
+    const { invoke } = window.__TAURI__.core;
+
+    const elapsed = document.getElementById("elapsed");
+
+    let startTime = 0;
+    let timerId = null;
+
+    function format(ms) {
+      const total = Math.floor(ms / 1000);
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      const mm = String(m).padStart(2, "0");
+      const ss = String(s).padStart(2, "0");
+      return h > 0 ? h + ":" + mm + ":" + ss : m + ":" + ss;
+    }
+
+    function tick() {
+      elapsed.textContent = format(Date.now() - startTime);
+    }
+
+    /// Appelée par Rust via eval() à chaque affichage de l'indicateur : la
+    /// page est gardée en vie et cachée entre deux sessions, le minuteur
+    /// repart de zéro ici. Remet aussi la page en mode enregistrement — la
+    /// fenêtre a pu rester en mode erreur (carte) entre deux sessions.
+    window.startTimer = function () {
+      if (timerId !== null) clearInterval(timerId);
+      document.body.classList.remove("errmode");
+      startTime = Date.now();
+      tick();
+      timerId = setInterval(tick, 500);
+    };
+
+    /// Appelée par Rust via eval() quand l'arrêt échoue : la fenêtre a déjà
+    /// été redimensionnée et repositionnée par Rust (aucune ACL sur cette
+    /// page), elle n'a qu'à afficher le message complet.
+    window.showRecError = function (msg) {
+      if (timerId !== null) { clearInterval(timerId); timerId = null; }
+      document.body.classList.add("errmode");
+      document.getElementById("error").textContent = msg;
+    };
+
+    document.getElementById("stop").addEventListener("click", () => {
+      // L'arrêt est piloté par Rust : en cas de réussite le toast apparaît,
+      // en cas d'échec Rust redimensionne cette fenêtre et affiche la carte
+      // d'erreur. Rien à faire ici, même en cas de rejet de la commande.
+      invoke("stop_recording").catch(() => {});
+    });
+
+    document.getElementById("close").addEventListener("click", () => {
+      invoke("close_rec_indicator").catch(() => {});
+    });
+  </script>
+</body>
+</html>

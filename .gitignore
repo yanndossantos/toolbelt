@@ -17,3 +17,6 @@
 # OS metadata
 Thumbs.db
 Desktop.ini
+
+# External binaries (too large for the repo)
+ffmpeg.exe

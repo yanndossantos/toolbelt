@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<title>Réglages Toolbelt</title>
+<style>
+  body { margin: 0; padding: 16px 24px; background: #24262b; color: #e8eaed;
+    font: 14px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; user-select: none; }
+  h2 { margin: 14px 0 8px; font-size: 13px; color: #65b7ee; }
+  section > div { background: #2c2f35; border-radius: 10px; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 16px;
+    min-height: 50px; padding: 2px 14px; }
+  .row + .row { border-top: 1px solid #34363d; }
+  small { display: block; color: #9da2ab; font-size: 12px; line-height: 1.5; word-break: break-all; }
+  button { font: inherit; color: inherit; background: #34363d; border: 1px solid #4a4d55;
+    border-radius: 8px; padding: 5px 12px; }
+  .seg { display: flex; flex: none; background: #34363d; border-radius: 8px; padding: 3px; }
+  .seg button { border: 0; background: transparent; }
+  .seg button.on { background: #1769aa; }
+  input[type=checkbox] { width: 18px; height: 18px; accent-color: #1769aa; }
+  #error { color: #f0a3a6; }
+</style>
+</head>
+<body>
+  <section><h2>Vidéo</h2><div>
+    <div class="row">Images par seconde
+      <span class="seg" data-key="fps"><button data-v="30">30</button><button data-v="60">60</button></span></div>
+    <div class="row"><div>Qualité<small id="qinfo"></small></div>
+      <span class="seg" data-key="quality"><button data-v="bas">Bas</button><button data-v="moyen">Moyen</button><button data-v="eleve">Élevé</button></span></div>
+    <label class="row">Son du système par défaut <input type="checkbox" data-key="sound"></label>
+    <div class="row">Compte à rebours
+      <span class="seg" data-key="countdown"><button data-v="0">0 s</button><button data-v="3">3 s</button><button data-v="5">5 s</button></span></div>
+    <div class="row"><div>Dossier des vidéos<small id="videoPath"></small></div><button data-dir="videoDir">Changer…</button></div>
+  </div></section>
+  <section><h2>Photo</h2><div>
+    <label class="row"><div>Copier aussi à l’enregistrement<small>Le bouton Copier ne change pas</small></div><input type="checkbox" data-key="copyOnSave"></label>
+    <div class="row"><div>Dossier des captures<small id="photoPath"></small></div><button data-dir="photoDir">Changer…</button></div>
+  </div></section>
+  <section><h2>Général</h2><div>
+    <div class="row">Raccourci de capture <small id="hotkey"></small></div>
+    <label class="row">Démarrer avec Windows <input type="checkbox" id="autostart"></label>
+  </div></section>
+  <p id="error"></p>
+
+<script>
+const invoke = window.__TAURI__.core.invoke;
+const QUALITY = { bas: [4, 30], moyen: [8, 60], eleve: [16, 120] };
+let view = null;
+
+const fail = (e) => { document.getElementById("error").textContent = String(e); };
+
+function show() {
+  const s = view.settings;
+  for (const seg of document.querySelectorAll(".seg")) {
+    for (const b of seg.children) b.classList.toggle("on", b.dataset.v === String(s[seg.dataset.key]));
+  }
+  for (const box of document.querySelectorAll("input[data-key]")) box.checked = s[box.dataset.key];
+  const [mbit, mo] = QUALITY[s.quality] || QUALITY.moyen;
+  document.getElementById("qinfo").innerHTML =
+    `max ${mbit} Mbit/s<br>environ ${mo} Mo par minute au plus<br>Résolution : celle de la zone`;
+  document.getElementById("videoPath").textContent = view.videoPath;
+  document.getElementById("photoPath").textContent = view.photoPath;
+}
+
+async function reload() {
+  view = await invoke("get_settings");
+  show();
+}
+
+/// Chaque changement est enregistré tout de suite.
+async function save(key, value) {
+  try {
+    document.getElementById("error").textContent = "";
+    await invoke("set_settings", { settings: { ...view.settings, [key]: value } });
+  } catch (e) { fail(e); }
+  await reload();
+}
+
+for (const seg of document.querySelectorAll(".seg")) {
+  for (const b of seg.children) {
+    b.addEventListener("click", () => {
+      const key = seg.dataset.key;
+      save(key, key === "quality" ? b.dataset.v : Number(b.dataset.v));
+    });
+  }
+}
+for (const box of document.querySelectorAll("input[data-key]")) {
+  box.addEventListener("change", () => save(box.dataset.key, box.checked));
+}
+for (const b of document.querySelectorAll("[data-dir]")) {
+  b.addEventListener("click", async () => {
+    try {
+      const current = b.dataset.dir === "videoDir" ? view.videoPath : view.photoPath;
+      const dir = await invoke("pick_folder", { current });
+      if (dir) await save(b.dataset.dir, dir);
+    } catch (e) { fail(e); }
+  });
+}
+
+const auto = document.getElementById("autostart");
+async function loadAutostart() {
+  const state = await invoke("get_autostart");
+  auto.checked = state.enabled;
+  if (state.error) fail(state.error);
+}
+auto.addEventListener("change", async () => {
+  try { await invoke("set_autostart", { enabled: auto.checked }); } catch (e) { fail(e); }
+  loadAutostart();
+});
+
+reload().catch(fail);
+loadAutostart().catch(fail);
+invoke("get_hotkey_label").then((t) => { document.getElementById("hotkey").textContent = t; }).catch(fail);
+</script>
+</body>
+</html>

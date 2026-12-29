@@ -50,6 +50,7 @@ pub fn file_name() -> String {
 /// DWM attributes (dwmapi.h).
 const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
 const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+const DWMWA_EXCLUDEFROMCAPTURE: u32 = 21;
 
 #[link(name = "dwmapi")]
 extern "system" {
@@ -82,6 +83,25 @@ pub fn disable_open_animation(hwnd: *mut std::ffi::c_void) -> i32 {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_TRANSITIONS_FORCEDISABLED,
+            &yes as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    }
+}
+
+/// Exclut la fenêtre de toute capture d'écran (BitBlt, gdigrab…).
+///
+/// L'indicateur d'enregistrement vit au-dessus de la zone enregistrée : sans
+/// cet attribut, il se filmerait lui-même. L'attribut est posé une fois à la
+/// création — c'est un attribut de fenêtre, pas un état.
+///
+/// Rend le `HRESULT` : 0 = S_OK.
+pub fn exclude_from_capture(hwnd: *mut std::ffi::c_void) -> i32 {
+    let yes: i32 = 1;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_EXCLUDEFROMCAPTURE,
             &yes as *const i32 as *const std::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         )

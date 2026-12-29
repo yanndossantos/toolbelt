@@ -76,6 +76,11 @@
     color: #9aa0a6;
     word-break: break-all;
   }
+  .note {
+    margin-top: 4px;
+    font-size: 11px;
+    color: #7fb3e8;
+  }
 </style>
 </head>
 <body>
@@ -84,6 +89,7 @@
       <div class="lead">Enregistré sous</div>
       <div class="name" id="name"></div>
       <div class="dir" id="dir"></div>
+      <div class="note" id="note" hidden></div>
     </div>
     <button id="open" title="Ouvrir le dossier des captures">Ouvrir</button>
   </div>
@@ -91,6 +97,7 @@
 <script>
 const invoke = window.__TAURI__.core.invoke;
 const card = document.getElementById("card");
+const openBtn = document.getElementById("open");
 
 /// Durée d'affichage pleine. Assez pour lire un nom de fichier, assez court
 /// pour ne pas traîner devant ce qu'on est reparti faire.
@@ -98,6 +105,11 @@ const LINGER = 2600;
 /// Doit rester aligné sur la durée de l'animation `fall` : la fenêtre est
 /// masquée à la fin, pas avant, sinon le fondu est coupé.
 const FADE = 180;
+
+/// Type de la dernière confirmation reçue (« capture » ou « recording ») :
+/// le bouton « Ouvrir » en dépend, et la carte peut être réaffichée pour un
+/// autre type sans que le bouton ait suivi.
+let currentKind = "capture";
 
 let linger = null;
 let fade = null;
@@ -135,6 +147,27 @@ window.showSaved = function (payload) {
   document.getElementById("name").textContent = payload.name;
   document.getElementById("dir").textContent = payload.dir;
 
+  // Ligne de diagnostic facultative (synchronisation des enregistrements).
+  const note = document.getElementById("note");
+  if (payload.note) {
+    note.textContent = payload.note;
+    note.hidden = false;
+  } else {
+    note.hidden = true;
+  }
+
+  // Libellé et destination du bouton adaptés au type : une capture part dans
+  // le dossier des captures, un enregistrement dans celui des enregistrements.
+  currentKind = payload.kind === "recording" ? "recording" : "capture";
+  document.querySelector(".lead").textContent =
+    currentKind === "recording"
+      ? "Enregistrement enregistré sous"
+      : "Enregistré sous";
+  openBtn.title =
+    currentKind === "recording"
+      ? "Ouvrir le dossier des enregistrements"
+      : "Ouvrir le dossier des captures";
+
   // Deux captures rapprochées : la seconde repart d'un délai plein plutôt
   // que d'hériter du reliquat de la première.
   holdOpen();
@@ -157,7 +190,8 @@ card.addEventListener("mouseenter", holdOpen);
 card.addEventListener("mouseleave", armDismiss);
 
 document.getElementById("open").addEventListener("click", () => {
-  invoke("open_screenshots_dir").catch(console.error);
+  invoke(currentKind === "recording" ? "open_recordings_dir" : "open_screenshots_dir")
+    .catch(console.error);
   // Le dossier est à l'écran, la confirmation n'a plus rien à dire.
   holdOpen();
   dismiss();

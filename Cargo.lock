@@ -3688,6 +3688,8 @@ dependencies = [
  "toolbelt-audio",
  "toolbelt-capture",
  "toolbelt-ddc",
+ "toolbelt-recorder",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -3717,6 +3719,13 @@ dependencies = [
  "toolbelt-audio",
  "toolbelt-capture",
  "toolbelt-ddc",
+]
+
+[[package]]
+name = "toolbelt-recorder"
+version = "0.1.0"
+dependencies = [
+ "windows 0.58.0",
 ]
 
 [[package]]

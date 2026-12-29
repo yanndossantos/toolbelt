@@ -3,11 +3,15 @@
 mod autostart;
 mod ddc_worker;
 mod hotkey;
+mod ocr;
+mod recorder;
 mod screenshot;
+mod settings;
 
 use base64::Engine;
 use arboard::{Clipboard, ImageData};
 use ddc_worker::{DdcWorker, MonitorInfo};
+use recorder::{begin_recording, close_rec_indicator, stop_recording, RecordingState};
 use screenshot::{HotkeyError, Pending};
 use std::borrow::Cow;
 use std::sync::Mutex;
@@ -23,16 +27,19 @@ const OVERLAY: &str = "overlay";
 const TOAST: &str = "toast";
 const VIEWER: &str = "viewer";
 const TRAY: &str = "main";
+/// Indicateur flottant pendant un enregistrement (arrêt + durée).
+const REC_INDICATOR: &str = "rec-indicator";
 /// Taille de la confirmation, en pixels logiques. Fixe : la fenêtre est
 /// assez grande pour un chemin de longueur courante, et le texte se replie
 /// dedans plutôt que de faire respirer la fenêtre à chaque capture.
 ///
 /// Ces dimensions incluent `TOAST_SHADOW` de chaque côté : la carte visible
-/// fait 404 × 84. La largeur tient compte du bouton « Ouvrir », qui prend sa
+/// fait 404 × 106. La largeur tient compte du bouton « Ouvrir », qui prend sa
 /// place à droite du texte — trop étroite, le chemin passerait sur deux
-/// lignes et déborderait de la hauteur.
+/// lignes et déborderait de la hauteur. La hauteur laisse la place à la ligne
+/// de diagnostic facultative (`note`) des enregistrements.
 const TOAST_W: f64 = 440.0;
-const TOAST_H: f64 = 120.0;
+const TOAST_H: f64 = 142.0;
 /// Bordure transparente réservée à l'ombre portée de la carte, à tenir égale
 /// à la marge de `#card` dans `toast.html`. Une fenêtre plus serrée que
 /// l'ombre la trancherait net sur ses bords.
@@ -49,6 +56,11 @@ const FLYOUT_MIN_H: f64 = 200.0;
 const FLYOUT_MAX_H: f64 = 1100.0;
 /// Écart entre le bas du flyout et le haut de l'icône de la zone de notification.
 const GAP: f64 = 12.0;
+/// Dimensions de l'indicateur d'enregistrement : bouton d'arrêt et durée.
+/// `pub(crate)` : la carte d'erreur (recorder.rs) redimensionne la même
+/// fenêtre et doit connaître la taille de la pilule pour la restaurer.
+pub(crate) const REC_INDICATOR_W: f64 = 196.0;
+pub(crate) const REC_INDICATOR_H: f64 = 56.0;
 
 // --- Commandes exposées au frontend ------------------------------------
 
@@ -188,42 +200,45 @@ fn quit(app: tauri::AppHandle) {
 
 /// Fige l'écran et ouvre l'overlay de sélection.
 ///
-/// Appelé depuis le thread du raccourci, jamais depuis l'UI. La capture y
-/// est faite directement — 80 ms sur deux écrans 1440p — plutôt que d'être
-/// renvoyée au thread principal : la retarder laisserait le temps à
-/// l'utilisateur de relâcher les touches devant une fenêtre qui change.
+/// L'overlay présente toujours les outils d'annotation **et** le bouton
+/// d'enregistrement : le mode est choisi par le bouton pressé, pas par un
+/// sélecteur préalable.
+///
+/// La capture, le positionnement et l'affichage partent du thread principal
+/// (`run_on_main_thread`) : appelable depuis le thread du raccourci comme
+/// depuis une commande Tauri.
 fn begin_capture(app: &tauri::AppHandle) {
-    let shot = match toolbelt_capture::capture_virtual_screen() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("capture : {e}");
-            return;
-        }
-    };
-
-    let (x, y) = (shot.origin_x, shot.origin_y);
-    let (w, h) = (shot.width, shot.height);
-
-    if let Some(pending) = app.try_state::<Pending>() {
-        if let Ok(mut guard) = pending.0.lock() {
-            *guard = Some(shot);
-        }
-    }
-
     let handle = app.clone();
-    // Déplacer et afficher une fenêtre sont des opérations Win32 : elles
-    // doivent partir du thread qui possède la boucle de messages de l'UI.
     let _ = app.run_on_main_thread(move || {
+        let shot = match toolbelt_capture::capture_virtual_screen() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("capture : {e}");
+                return;
+            }
+        };
+
         let Some(win) = handle.get_webview_window(OVERLAY) else {
             return;
         };
-        // En pixels physiques : l'overlay doit recouvrir le bureau virtuel
-        // exactement, sinon la correspondance entre le clic et l'image
-        // capturée est décalée.
+
+        // Dimensions lues avant le déplacement : `shot` passe dans `Pending`
+        // juste après, et l'overlay doit être positionné sur les mêmes
+        // pixels physiques que l'image capturée, sinon le clic et le
+        // cadrage seraient décalés.
+        let (x, y, w, h) = (shot.origin_x, shot.origin_y, shot.width, shot.height);
+
+        if let Some(pending) = handle.try_state::<Pending>() {
+            if let Ok(mut guard) = pending.0.lock() {
+                *guard = Some(shot);
+            }
+        }
+
         let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
         let _ = win.set_size(tauri::PhysicalSize::new(w, h));
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = win.eval("window.startCapture()");
     });
 }
 
@@ -235,11 +250,16 @@ fn close_overlay(app: &tauri::AppHandle) {
 
 /// Contenu de la confirmation. Le nom du fichier et son dossier sont séparés
 /// pour que le frontend puisse mettre en avant le premier : c'est la partie
-/// qu'on cherche à lire, le dossier est toujours le même.
+/// qu'on cherche à lire, le dossier est toujours le même. `kind` distingue
+/// capture et enregistrement : le texte d'appel et la destination du
+/// bouton « Ouvrir » changent. `note` est une ligne d'information facultative
+/// (diagnostic de synchronisation des enregistrements).
 #[derive(Clone, serde::Serialize)]
 struct SavedToast {
     name: String,
     dir: String,
+    kind: &'static str,
+    note: Option<String>,
 }
 
 /// Affiche la confirmation en bas à droite de l'écran principal.
@@ -249,7 +269,7 @@ struct SavedToast {
 /// doit pouvoir rester à l'écran pendant qu'on retourne travailler, donc
 /// elle ne prend pas le focus (`never_activate`) et laisse passer les clics
 /// (`set_ignore_cursor_events`).
-fn show_toast(app: &tauri::AppHandle, path: &std::path::Path) {
+fn show_toast(app: &tauri::AppHandle, path: &std::path::Path, kind: &'static str, note: Option<String>) {
     let payload = SavedToast {
         name: path
             .file_name()
@@ -259,6 +279,8 @@ fn show_toast(app: &tauri::AppHandle, path: &std::path::Path) {
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
+        kind,
+        note,
     };
 
     let handle = app.clone();
@@ -300,6 +322,12 @@ fn show_toast(app: &tauri::AppHandle, path: &std::path::Path) {
         }
         let _ = win.show();
     });
+}
+
+/// Confirmation d'un enregistrement : même carte, libellé adapté, plus une
+/// ligne facultative de diagnostic (synchronisation audio/vidéo).
+fn show_recording_toast(app: &tauri::AppHandle, path: &std::path::Path, note: Option<String>) {
+    show_toast(app, path, "recording", note);
 }
 
 /// Referme la confirmation. Appelée par sa propre page après le délai.
@@ -394,7 +422,7 @@ fn save_capture(
             )
             .map_err(|e| e.to_string())?;
 
-        let path = screenshot::output_dir()
+        let path = settings::photo_dir()
             .ok_or("USERPROFILE introuvable")?
             .join(screenshot::file_name());
 
@@ -406,7 +434,7 @@ fn save_capture(
         *guard = None;
     }
     close_overlay(&app);
-    show_toast(&app, &path);
+    show_toast(&app, &path, "capture", None);
 
     Ok(path.to_string_lossy().into_owned())
 }
@@ -450,7 +478,7 @@ fn save_annotated_capture(
     pending: tauri::State<Pending>,
     png_data: String,
 ) -> Result<String, String> {
-    persist_annotated_capture(&app, &pending, &png_data, false)
+    persist_annotated_capture(&app, &pending, &png_data, settings::load().copy_on_save)
 }
 
 #[tauri::command]
@@ -493,7 +521,7 @@ fn persist_annotated_capture(
         _ => return Err("format PNG non pris en charge".to_string()),
     };
 
-    let path = screenshot::output_dir()
+    let path = settings::photo_dir()
         .ok_or("USERPROFILE introuvable")?
         .join(screenshot::file_name());
     std::fs::create_dir_all(path.parent().ok_or("dossier invalide")?).map_err(|e| e.to_string())?;
@@ -514,7 +542,7 @@ fn persist_annotated_capture(
         *guard = None;
     }
     close_overlay(&app);
-    show_toast(&app, &path);
+    show_toast(&app, &path, "capture", None);
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -571,11 +599,29 @@ fn get_hotkey_label() -> &'static str {
 /// erreur de l'Explorateur au lieu d'un dossier vide.
 #[tauri::command]
 fn open_screenshots_dir() -> Result<(), String> {
-    let dir = screenshot::output_dir().ok_or("USERPROFILE introuvable")?;
+    let dir = settings::photo_dir().ok_or("USERPROFILE introuvable")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
     // `explorer.exe` rend un code de sortie non nul même quand il réussit :
     // on lance sans attendre, et seul l'échec du démarrage est une erreur.
+    std::process::Command::new("explorer")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("ouverture de l'Explorateur : {e}"))?;
+    Ok(())
+}
+
+/// Ouvre le dossier des enregistrements dans l'Explorateur.
+///
+/// Même logique que les captures : le dossier est créé s'il n'existe pas —
+/// au premier lancement, aucun enregistrement n'a encore été fait, et ouvrir
+/// un chemin absent afficherait une erreur de l'Explorateur au lieu d'un
+/// dossier vide.
+#[tauri::command]
+fn open_recordings_dir() -> Result<(), String> {
+    let dir = settings::load().video_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
     std::process::Command::new("explorer")
         .arg(&dir)
         .spawn()
@@ -718,6 +764,23 @@ fn build_tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let devices = audio_outputs();
 
     let mut menu = MenuBuilder::new(app);
+
+    // Pendant une session, le menu devient bouton d'arrêt. La
+    // reconstruction a lieu au survol de l'icône (`TrayIconEvent::Enter`),
+    // jamais pendant que Windows affiche le menu — voir `refresh_tray_menu`.
+    let recording = app
+        .try_state::<RecordingState>()
+        .and_then(|state| state.0.lock().ok().map(|g| g.is_some()))
+        .unwrap_or(false);
+    if recording {
+        menu = menu
+            .item(
+                &MenuItemBuilder::with_id("stop-recording", "Arrêter l'enregistrement")
+                    .build(app)?,
+            )
+            .separator();
+    }
+
     if devices.is_empty() {
         menu = menu.item(
             &MenuItemBuilder::with_id("audio:none", "Aucune sortie")
@@ -736,6 +799,7 @@ fn build_tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
     menu.separator()
         .item(&MenuItemBuilder::with_id("open", "Ouvrir").build(app)?)
+        .item(&MenuItemBuilder::with_id("settings", "Réglages…").build(app)?)
         .item(
             &MenuItemBuilder::with_id("sound-settings", "Réglages son")
                 .build(app)?,
@@ -788,6 +852,13 @@ fn refresh_tray_menu(app: &tauri::AppHandle, force: bool) {
 fn on_menu(app: &tauri::AppHandle, id: &str) {
     match id {
         "quit" => app.exit(0),
+        "stop-recording" => {
+            // L'arrêt peut bloquer quelques secondes pendant le mux : hors
+            // du thread principal (les événements de menu arrivent là),
+            // mais sur un thread dédié — le tray ne doit pas se figer.
+            let handle = app.clone();
+            std::thread::spawn(move || recorder::stop_recording_now(&handle));
+        }
         "open" => {
             if let Some(win) = app.get_webview_window(FLYOUT) {
                 let anchor = app.state::<TrayAnchor>();
@@ -795,6 +866,14 @@ fn on_menu(app: &tauri::AppHandle, id: &str) {
                 let _ = win.show();
                 let _ = win.set_focus();
             }
+        }
+        "settings" => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = settings::show_window(&app) {
+                    eprintln!("{e}");
+                }
+            });
         }
         "sound-settings" => {
             let _ = std::process::Command::new("control.exe")
@@ -845,10 +924,19 @@ fn main() {
             copy_annotated_capture,
             save_and_show_capture,
             close_capture,
+            ocr::ocr_copy_text,
+            settings::get_settings,
+            settings::set_settings,
+            settings::open_settings,
+            settings::pick_folder,
             hide_toast,
             get_hotkey_error,
             get_hotkey_label,
             open_screenshots_dir,
+            open_recordings_dir,
+            begin_recording,
+            stop_recording,
+            close_rec_indicator,
             quit
         ])
         .setup(|app| {
@@ -857,6 +945,7 @@ fn main() {
             app.manage(MenuRefresh::default());
             app.manage(Pending::default());
             app.manage(HotkeyError::default());
+            app.manage(RecordingState::default());
 
             // La fenêtre est créée une fois et gardée en vie. La détruire
             // économiserait de la RAM mais coûterait 200 à 500 ms de
@@ -944,6 +1033,33 @@ fn main() {
                 screenshot::never_activate(hwnd.0 as *mut std::ffi::c_void);
             }
 
+            // Indicateur flottant pendant un enregistrement : bouton
+            // d'arrêt et durée écoulée. Il vit au-dessus de la zone
+            // enregistrée : exclus de la capture, sinon il se filmerait
+            // lui-même. Il ne prend pas le focus (l'utilisateur continue
+            // son travail) mais reste cliquable, comme la confirmation.
+            let rec_indicator = WebviewWindowBuilder::new(
+                app,
+                REC_INDICATOR,
+                WebviewUrl::App("rec-indicator.html".into()),
+            )
+            .title("Enregistrement")
+            .inner_size(REC_INDICATOR_W, REC_INDICATOR_H)
+            .decorations(false)
+            .resizable(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .transparent(true)
+            .shadow(false)
+            .focused(false)
+            .visible(false)
+            .build()?;
+
+            if let Ok(hwnd) = rec_indicator.hwnd() {
+                screenshot::exclude_from_capture(hwnd.0 as *mut std::ffi::c_void);
+                screenshot::never_activate(hwnd.0 as *mut std::ffi::c_void);
+            }
+
             // Aperçu de la dernière capture. La fenêtre est gardée en vie
             // pour que le bouton de la barre d'outils reste instantané entre
             // deux captures. Fermer la fenêtre la masque afin qu'elle puisse
@@ -967,7 +1083,25 @@ fn main() {
             });
 
             let hotkey_handle = app.handle().clone();
-            if let Err(e) = hotkey::spawn(move || begin_capture(&hotkey_handle)) {
+            if let Err(e) = hotkey::spawn(move || {
+                // Raccourci contextuel : enregistrement en cours → arrêt,
+                // sinon → overlay de sélection (capture ou enregistrement).
+                // Le test verrouille l'état partagé ; aucune fenêtre n'est
+                // touchée ici.
+                let recording = hotkey_handle
+                    .try_state::<RecordingState>()
+                    .and_then(|state| state.0.lock().ok().map(|g| g.is_some()))
+                    .unwrap_or(false);
+                if recording {
+                    // L'arrêt peut bloquer quelques secondes pendant le mux :
+                    // hors du thread du hotkey, qui possède sa propre boucle
+                    // de messages — la figer figerait le raccourci lui-même.
+                    let handle = hotkey_handle.clone();
+                    std::thread::spawn(move || recorder::stop_recording_now(&handle));
+                } else {
+                    begin_capture(&hotkey_handle);
+                }
+            }) {
                 // Un raccourci muet est indiscernable d'une application
                 // plantée. On garde l'erreur pour l'afficher dans le flyout.
                 eprintln!("raccourci : {e}");
